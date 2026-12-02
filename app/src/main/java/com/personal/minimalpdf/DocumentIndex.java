@@ -50,14 +50,16 @@ public final class DocumentIndex {
     private DocumentIndex() { }
 
     public static SearchResult search(ContentResolver resolver, Uri uri,
-                                      String query, BooleanSupplier cancelled)
+                                      String password, String query, BooleanSupplier cancelled)
                                       throws IOException {
         SearchResult results = new SearchResult();
         String term = query.trim().toLowerCase(Locale.ROOT);
         if (term.length() < 2) return results;
         try (InputStream stream = resolver.openInputStream(uri)) {
             if (stream == null) throw new IOException("Document cannot be opened");
-            try (PDDocument doc = PDDocument.load(stream)) {
+            try (PDDocument doc = PDDocument.load(stream, password == null ? "" : password)) {
+                if (!doc.getCurrentAccessPermission().canExtractContent())
+                    throw new IOException("Text extraction is restricted by this PDF");
                 TextScanner stripper = new TextScanner(term);
                 for (int i = 0; i < doc.getNumberOfPages(); i++) {
                     if (cancelled.getAsBoolean() || results.matches.size() >= 200) {
@@ -163,12 +165,12 @@ public final class DocumentIndex {
         }
     }
 
-    public static List<Chapter> chapters(ContentResolver resolver, Uri uri)
+    public static List<Chapter> chapters(ContentResolver resolver, Uri uri, String password)
         throws IOException {
         List<Chapter> output = new ArrayList<>();
         try (InputStream stream = resolver.openInputStream(uri)) {
             if (stream == null) return output;
-            try (PDDocument document = PDDocument.load(stream)) {
+            try (PDDocument document = PDDocument.load(stream, password == null ? "" : password)) {
                 PDDocumentOutline outline = document.getDocumentCatalog().getDocumentOutline();
                 if (outline != null) {
                     appendOutline(document, outline.getFirstChild(), output, 0);
