@@ -36,11 +36,13 @@ import com.tom_roush.pdfbox.android.PDFBoxResourceLoader;
 import com.tom_roush.pdfbox.cos.COSName;
 import com.tom_roush.pdfbox.pdmodel.PDDocument;
 import com.tom_roush.pdfbox.pdmodel.PDPage;
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException;
 
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
@@ -63,6 +65,8 @@ public class MainActivity extends Activity {
         final ArrayList<Chapter> chapters = new ArrayList<>();
         boolean chaptersLoaded;
         boolean chaptersLoading;
+        // In-memory only; never included in saved library or instance state.
+        String password;
         DocumentSession(Uri uri, String name) { this.uri = uri; this.name = name; }
     }
     private static final class Chapter {
@@ -134,7 +138,8 @@ public class MainActivity extends Activity {
     private final ExecutorService documentWorker = Executors.newSingleThreadExecutor();
     private Runnable pendingDocumentSwitch;
     private int requestedDocument = -1;
-    private int documentSwitchGeneration;
+    private volatile int documentSwitchGeneration;
+    private AlertDialog passwordDialog;
     private boolean pageJumpQueued;
     private int pendingPageJump;
     private boolean editMenuOpen;
@@ -719,6 +724,7 @@ public class MainActivity extends Activity {
     private void moveOpenDocument(int from, int to) {
         if (from < 0 || from >= documents.size() ||
             to < 0 || to >= documents.size() || from == to) return;
+        cancelRequestedDocumentSwitch();
         saveActiveSession();
         DocumentSession active = activeDocument >= 0 ? documents.get(activeDocument) : null;
         DocumentSession item = documents.remove(from);
@@ -1163,14 +1169,14 @@ public class MainActivity extends Activity {
         final int originalPage = pageOrder.get(position);
         final int request = ++focusGeneration;
         final Uri source = sourceUri;
+        final String password = activePassword();
 
         background.execute(() -> {
             Bitmap rendered = null;
             String error = null;
-            try (ParcelFileDescriptor descriptor =
-                     getContentResolver().openFileDescriptor(source, "r")) {
-                if (descriptor == null) throw new Exception("Can't open PDF");
-                try (PdfRenderer focusedRenderer = new PdfRenderer(descriptor);
+            try {
+                OpenedPdf focused = openPdf(source, password);
+                try (PdfRenderer focusedRenderer = focused.renderer;
                      PdfRenderer.Page page = focusedRenderer.openPage(originalPage)) {
                     float scale = Math.min(3.5f,
                         3000f / Math.max(page.getWidth(), page.getHeight()));
@@ -1406,6 +1412,7 @@ public class MainActivity extends Activity {
 
     private void addToRecent(DocumentSession session) {
         if (session == null) return;
+        session.password = null;
         recentDocuments.removeIf(item -> item.uri.equals(session.uri));
         recentDocuments.add(0, session);
         while (recentDocuments.size() > 12)
@@ -1492,10 +1499,11 @@ public class MainActivity extends Activity {
     private void loadChapters(DocumentSession session) {
         if (session.chaptersLoaded || session.chaptersLoading) return;
         session.chaptersLoading = true;
+        final String password = session.password;
         chapterWorker.execute(() -> {
             try {
                 List<DocumentIndex.Chapter> found =
-                    DocumentIndex.chapters(getContentResolver(), session.uri);
+                    DocumentIndex.chapters(getContentResolver(), session.uri, password);
                 runOnUiThread(() -> {
                     if (!documents.contains(session)) return;
                     session.chapters.clear();
@@ -1679,6 +1687,7 @@ public class MainActivity extends Activity {
         updateSearchControls();
 
         final Uri document = sourceUri;
+        final String password = activePassword();
         input.addTextChangedListener(new android.text.TextWatcher() {
             @Override public void beforeTextChanged(CharSequence value, int start,
                                                      int count, int after) { }
@@ -1703,7 +1712,7 @@ public class MainActivity extends Activity {
                     String failure = null;
                     try {
                         result = DocumentIndex.search(getContentResolver(),
-                            document, query, () -> generation != searchGeneration);
+                            document, password, query, () -> generation != searchGeneration);
                     } catch (Exception error) {
                         failure = errorMessage(error);
                     }
@@ -1868,6 +1877,10 @@ public class MainActivity extends Activity {
 
     private void cancelRequestedDocumentSwitch() {
         documentSwitchGeneration++;
+        if (passwordDialog != null) {
+            passwordDialog.dismiss();
+            passwordDialog = null;
+        }
         if (pendingDocumentSwitch != null) {
             uiHandler.removeCallbacks(pendingDocumentSwitch);
             pendingDocumentSwitch = null;
@@ -1917,27 +1930,73 @@ public class MainActivity extends Activity {
         loadChapters(chosen);
     }
 
-    /** Normal tap selection may open immediately; finger-driven changes use
-     * background loading below to keep the UI thread free. */
-    private void switchDocument(int position) {
-        if (busy || position < 0 || position >= documents.size()) return;
-        cancelRequestedDocumentSwitch();
-        if (position == activeDocument && renderer != null) return;
-        try {
-            ParcelFileDescriptor descriptor =
-                getContentResolver().openFileDescriptor(documents.get(position).uri, "r");
-            if (descriptor == null) throw new Exception("Could not read file");
-            PdfRenderer opened;
-            try { opened = new PdfRenderer(descriptor); }
-            catch (Exception error) { descriptor.close(); throw error; }
-            applyOpenedDocument(position, descriptor, opened);
-        } catch (Exception error) {
-            toast("Could not open PDF: " + error.getMessage());
+    private static final class OpenedPdf {
+        final ParcelFileDescriptor descriptor;
+        final PdfRenderer renderer;
+        final String password;
+        OpenedPdf(ParcelFileDescriptor descriptor, PdfRenderer renderer, String password) {
+            this.descriptor = descriptor;
+            this.renderer = renderer;
+            this.password = password;
         }
     }
 
-    /** Keep the PDF name and wheel moving with the finger, while opening the
-     * requested PDF off-thread. Stale requests are discarded when scrubbing fast. */
+    private String activePassword() {
+        return activeDocument >= 0 && activeDocument < documents.size()
+            ? documents.get(activeDocument).password : null;
+    }
+
+    // PdfRenderer on older Android cannot accept passwords. Keep the normal
+    // fast path and use the existing PDFBox library only when necessary.
+    private OpenedPdf openPdf(Uri uri, String password) throws IOException {
+        if (password == null) {
+            ParcelFileDescriptor descriptor = getContentResolver().openFileDescriptor(uri, "r");
+            if (descriptor == null) throw new IOException("Could not read file");
+            try {
+                return new OpenedPdf(descriptor, new PdfRenderer(descriptor), null);
+            } catch (SecurityException protectedPdf) {
+                descriptor.close();
+                // Try the empty password first (some encrypted files open freely).
+            } catch (IOException | RuntimeException failure) {
+                descriptor.close();
+                throw failure;
+            }
+        }
+
+        try (InputStream input = getContentResolver().openInputStream(uri)) {
+            if (input == null) throw new IOException("Could not read file");
+            try (PDDocument document = PDDocument.load(input, password == null ? "" : password)) {
+                // Open a private, seekable file and unlink it BEFORE writing any
+                // decrypted content. The OS releases it when descriptors close,
+                // including if the app is killed. Never modify the original.
+                File temporary = File.createTempFile("reader-", ".tmp", getCacheDir());
+                ParcelFileDescriptor descriptor = null;
+                try {
+                    try (FileOutputStream output = new FileOutputStream(temporary)) {
+                        descriptor = ParcelFileDescriptor.open(temporary,
+                            ParcelFileDescriptor.MODE_READ_ONLY);
+                        if (!temporary.delete())
+                            throw new IOException("Could not secure temporary PDF");
+                        document.setAllSecurityToBeRemoved(true);
+                        document.save(output);
+                    }
+                    PdfRenderer opened = new PdfRenderer(descriptor);
+                    return new OpenedPdf(descriptor, opened, password == null ? "" : password);
+                } catch (IOException | RuntimeException failure) {
+                    if (descriptor != null) try { descriptor.close(); } catch (IOException ignored) { }
+                    throw failure;
+                } finally {
+                    temporary.delete();
+                }
+            }
+        }
+    }
+
+    private void switchDocument(int position) {
+        requestDocumentSwitchLive(position, true);
+    }
+
+    /** Keep loading and password validation off the UI thread. */
     private void requestDocumentSwitchLive(int position, boolean immediate) {
         if (busy || position < 0 || position >= documents.size()) return;
         if (position == activeDocument && renderer != null) {
@@ -1945,54 +2004,101 @@ public class MainActivity extends Activity {
             return;
         }
         if (requestedDocument == position) return;
-
         cancelRequestedDocumentSwitch();
         requestedDocument = position;
         final int token = documentSwitchGeneration;
-        final Uri uri = documents.get(position).uri;
+        final DocumentSession session = documents.get(position);
         Runnable request = () -> {
             pendingDocumentSwitch = null;
-            documentWorker.execute(() -> {
-                if (token != documentSwitchGeneration) return;
-                ParcelFileDescriptor descriptor = null;
-                PdfRenderer opened = null;
-                String error = null;
-                try {
-                    descriptor = getContentResolver().openFileDescriptor(uri, "r");
-                    if (descriptor == null) throw new Exception("Could not read file");
-                    opened = new PdfRenderer(descriptor);
-                } catch (Exception failure) {
-                    error = failure.getMessage();
-                    if (opened != null) { try { opened.close(); } catch (Exception ignored) { } }
-                    if (descriptor != null) { try { descriptor.close(); } catch (Exception ignored) { } }
-                    opened = null;
-                    descriptor = null;
-                }
-                final ParcelFileDescriptor readyDescriptor = descriptor;
-                final PdfRenderer readyRenderer = opened;
-                final String failureMessage = error;
-                runOnUiThread(() -> {
-                    if (token != documentSwitchGeneration || isFinishing() || isDestroyed()) {
-                        if (readyRenderer != null) {
-                            try { readyRenderer.close(); } catch (Exception ignored) { }
-                        }
-                        if (readyDescriptor != null) {
-                            try { readyDescriptor.close(); } catch (Exception ignored) { }
-                        }
-                        return;
-                    }
-                    if (readyDescriptor != null && readyRenderer != null) {
-                        applyOpenedDocument(position, readyDescriptor, readyRenderer);
-                    } else {
-                        requestedDocument = -1;
-                        refreshUI();
-                        toast("Could not open PDF: " + failureMessage);
-                    }
-                });
-            });
+            openRequestedDocument(session, session.password, token);
         };
         pendingDocumentSwitch = request;
         uiHandler.postDelayed(request, immediate ? 0 : 55);
+    }
+
+    private void openRequestedDocument(DocumentSession session, String password, int token) {
+        documentWorker.execute(() -> {
+            if (token != documentSwitchGeneration) return;
+            OpenedPdf result = null;
+            boolean needsPassword = false;
+            String error = null;
+            try {
+                result = openPdf(session.uri, password);
+            } catch (InvalidPasswordException failure) {
+                needsPassword = true;
+            } catch (Exception failure) {
+                error = errorMessage(failure);
+            }
+            final OpenedPdf opened = result;
+            final boolean locked = needsPassword;
+            final String message = error;
+            runOnUiThread(() -> {
+                int position = documents.indexOf(session);
+                if (token != documentSwitchGeneration || isFinishing() ||
+                    isDestroyed() || position < 0 || busy) {
+                    if (opened != null) {
+                        try { opened.renderer.close(); } catch (Exception ignored) { }
+                    }
+                    if (token == documentSwitchGeneration) requestedDocument = -1;
+                    return;
+                }
+                if (opened != null) {
+                    session.password = opened.password;
+                    applyOpenedDocument(position, opened.descriptor, opened.renderer);
+                } else if (locked) {
+                    session.password = null;
+                    showPasswordDialog(session, token, password != null);
+                } else {
+                    requestedDocument = -1;
+                    refreshUI();
+                    toast("Could not open PDF: " + message);
+                }
+            });
+        });
+    }
+
+    private void showPasswordDialog(DocumentSession session, int token, boolean incorrect) {
+        if (passwordDialog != null) passwordDialog.dismiss();
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setHint("PDF password");
+        input.setSaveEnabled(false);
+        input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        LinearLayout content = new LinearLayout(this);
+        content.setPadding(dp(24), dp(8), dp(24), 0);
+        content.addView(input, new LinearLayout.LayoutParams(-1, -2));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle("Unlock PDF")
+            .setMessage((incorrect ? "Incorrect password. Try again.\n" : "") + session.name)
+            .setView(content)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Open", null)
+            .create();
+        passwordDialog = dialog;
+        dialog.setOnCancelListener(ignored -> {
+            if (token == documentSwitchGeneration) {
+                requestedDocument = -1;
+                refreshUI();
+            }
+        });
+        dialog.setOnDismissListener(ignored -> {
+            input.setText("");
+            if (passwordDialog == dialog) passwordDialog = null;
+        });
+        dialog.setOnShowListener(ignored -> {
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> dialog.cancel());
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                String entered = input.getText().toString();
+                dialog.dismiss();
+                if (token == documentSwitchGeneration)
+                    openRequestedDocument(session, entered, token);
+            });
+        });
+        input.requestFocus();
+        if (dialog.getWindow() != null) dialog.getWindow().setSoftInputMode(
+            android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        dialog.show();
     }
 
     private void closeAllDocuments() {
@@ -2156,6 +2262,10 @@ public class MainActivity extends Activity {
 
     private void chooseSaveDestination(ArrayList<Integer> pages, String suffix) {
         if (!ready()) return;
+        if (activePassword() != null && !isOriginalSelection(pages, renderer.getPageCount())) {
+            toast("Edited export is unavailable for protected PDFs");
+            return;
+        }
         pendingSavePages = pages;
         Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         save.addCategory(Intent.CATEGORY_OPENABLE);
@@ -2185,6 +2295,10 @@ public class MainActivity extends Activity {
 
     private void sharePages(ArrayList<Integer> selection) {
         if (!ready()) return;
+        if (activePassword() != null && !isOriginalSelection(selection, renderer.getPageCount())) {
+            toast("Edited sharing is unavailable for protected PDFs");
+            return;
+        }
         final Uri original = sourceUri;
         final int total = renderer.getPageCount();
         setBusy(true);
@@ -2232,10 +2346,7 @@ public class MainActivity extends Activity {
     private void writeSelection(Uri source, OutputStream destination, List<Integer> selection,
                                 int totalPages) throws Exception {
         if (selection.isEmpty()) throw new Exception("Select at least one page");
-        boolean unchanged = selection.size() == totalPages;
-        for (int i = 0; unchanged && i < selection.size(); i++) {
-            unchanged = selection.get(i) == i;
-        }
+        boolean unchanged = isOriginalSelection(selection, totalPages);
         try (InputStream input = new BufferedInputStream(getContentResolver().openInputStream(source))) {
             if (unchanged) {
                 byte[] buffer = new byte[65536];
@@ -2244,6 +2355,8 @@ public class MainActivity extends Activity {
             } else {
                 try (PDDocument original = PDDocument.load(input);
                      PDDocument result = new PDDocument()) {
+                    if (original.isEncrypted())
+                        throw new IOException("Edited export is unavailable for protected PDFs");
                     for (int originalPage : selection) {
                         if (originalPage < 0 || originalPage >= original.getNumberOfPages())
                             throw new Exception("The source PDF has changed");
@@ -2263,6 +2376,13 @@ public class MainActivity extends Activity {
             }
             destination.flush();
         }
+    }
+
+    private boolean isOriginalSelection(List<Integer> selection, int totalPages) {
+        if (selection.size() != totalPages) return false;
+        for (int i = 0; i < totalPages; i++)
+            if (selection.get(i) != i) return false;
+        return true;
     }
 
     private String errorMessage(Exception error) {
